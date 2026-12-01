@@ -28,37 +28,48 @@ EOF
 # Bash must parse this entire function before any maintenance starts. A
 # truncated curl stream cannot execute purge without its verification tail.
 main() {
-DRY_RUN=0
-KEEP=2
-while (($#)); do
-    case "$1" in
-        --dry-run) DRY_RUN=1 ;;
-        --keep)
-            (($# >= 2)) || die '--keep 缺少数量。'
-            [[ $2 =~ ^[1-9][0-9]?$ ]] || die '--keep 必须为 1 至 99 的整数。'
-            KEEP=$2; shift ;;
-        -h|--help) usage; exit 0 ;;
-        *) die "未知参数: $1" ;;
-    esac
-    shift
-done
-((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))) || die '需要 Bash 4.4 或更新版本。'
-((EUID == 0)) || die '请使用 root 权限运行。'
-for command_name in apt-get apt-mark dpkg dpkg-query uname sort realpath readlink sha256sum cat cmp; do
-    command -v "$command_name" >/dev/null || die "缺少必需命令: $command_name"
-done
-[[ $(uname -s) == Linux ]] || die '仅支持 Linux 系统。'
-[[ ! -e /.dockerenv && ! -e /run/.containerenv && ! -e /run/systemd/container ]] || die '容器使用宿主内核，拒绝清理。'
-if command -v systemd-detect-virt >/dev/null; then
-    if container_type=$(systemd-detect-virt --container); then
-        die "容器使用宿主内核，拒绝清理: $container_type"
-    else
-        detection_status=$?
-        ((detection_status == 1)) || die '无法确认是否运行于容器。'
+    DRY_RUN=0
+    KEEP=2
+    while (($#)); do
+        case "$1" in
+            --dry-run) DRY_RUN=1 ;;
+            --keep)
+                (($# >= 2)) || die '--keep 缺少数量。'
+                [[ $2 =~ ^[1-9][0-9]?$ ]] || die '--keep 必须为 1 至 99 的整数。'
+                KEEP=$2; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "未知参数: $1" ;;
+        esac
+        shift
+    done
+    ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))) || die '需要 Bash 4.4 或更新版本。'
+    ((EUID == 0)) || die '请使用 root 权限运行。'
+    for command_name in apt-get apt-mark dpkg dpkg-query uname sort realpath readlink sha256sum cat cmp; do
+        command -v "$command_name" >/dev/null || die "缺少必需命令: $command_name"
+    done
+    [[ $(uname -s) == Linux ]] || die '仅支持 Linux 系统。'
+    [[ ! -e /.dockerenv && ! -e /run/.containerenv && ! -e /run/systemd/container ]] || die '容器使用宿主内核，拒绝清理。'
+    if command -v systemd-detect-virt >/dev/null; then
+        if container_type=$(systemd-detect-virt --container); then
+            die "容器使用宿主内核，拒绝清理: $container_type"
+        else
+            detection_status=$?
+            ((detection_status == 1)) || die '无法确认是否运行于容器。'
+        fi
     fi
-fi
 
-# This lock serializes this tool only. APT's locked transaction is checked below.
+    if ((DRY_RUN)); then
+        manage_kernels
+        return
+    fi
+    # The outer shell holds the lock through verification and cleanup.
+    command -v flock >/dev/null || die '缺少 flock。'
+    exec 9>/run/lock/kernel-manager.lock
+    flock -n 9 || die '另一个 kernel_manager 实例正在运行。'
+    manage_kernels 9>&-
+}
+
+manage_kernels() (
 GUARD_DIR=''
 cleanup_guard() {
     if [[ -n $GUARD_DIR ]]; then
@@ -67,11 +78,6 @@ cleanup_guard() {
     fi
 }
 trap cleanup_guard EXIT
-if ((!DRY_RUN)); then
-    command -v flock >/dev/null || die '缺少 flock。'
-    exec 9>/run/lock/kernel-manager.lock
-    flock -n 9 || die '另一个 kernel_manager 实例正在运行。'
-fi
 audit_dpkg() {
     local audit
     audit=$(dpkg --audit 2>&1) || die "dpkg 审计失败: $audit"
@@ -133,8 +139,8 @@ else
     [[ $os_id != ubuntu ]] || PLATFORM=Ubuntu
 fi
 BOOT_BACKEND=unsupported
-if [[ $PLATFORM == PVE ]]; then
-    BOOT_BACKEND=pve
+if [[ $PLATFORM == PVE && -s /etc/kernel/proxmox-boot-uuids ]]; then
+    BOOT_BACKEND=pve-esp
 elif [[ $PLATFORM == Armbian && ( -e /boot/Image || -e /boot/zImage || -e /boot/uImage || -e /boot/uInitrd ) ]]; then
     BOOT_BACKEND=u-boot
 elif command -v update-grub >/dev/null && [[ -d /boot/grub ]]; then
@@ -355,12 +361,14 @@ for abi in "${SORTED_ABIS[@]}"; do
         [[ -z ${HELD[${package%%:*}]+x} ]] || protect "$abi" "包已 hold: $package"
     done <<<"${COMPONENTS[$abi]}"
 done
+FALLBACK_KERNEL=''
 if ((KEEP >= 2)); then
     # A pending upgrade must not replace the running kernel's usable fallback.
     for abi in "${SORTED_ABIS[@]}"; do
         if [[ $RUNNING_KERNEL != *-rc[0-9]* && $abi == *-rc[0-9]* ]]; then continue; fi
         if [[ ${GROUP[$abi]} == "${GROUP[$RUNNING_KERNEL]}" ]] &&
             dpkg --compare-versions "${ORDER_VERSION[$abi]}" lt "${ORDER_VERSION[$RUNNING_KERNEL]}"; then
+            FALLBACK_KERNEL=$abi
             protect "$abi" '当前运行内核的上一版本备用'
             break
         fi
@@ -535,12 +543,23 @@ if ((${#CANDIDATE_ABIS[@]} == 0)); then
     printf '没有可清理的内核软件包。未归属软件包的旧文件不在自动删除范围内。\n'
     exit 0
 fi
-if [[ $BOOT_BACKEND == u-boot ]]; then
-    [[ -s /boot/Image || -s /boot/zImage || -s /boot/uImage ]] || die 'Armbian 启动镜像缺失。'
-    [[ -s /boot/uInitrd ]] || die 'Armbian uInitrd 缺失。'
-elif [[ $BOOT_BACKEND == unsupported ]]; then
-    die '启动布局尚不能可靠验证，拒绝自动清理。'
-fi
+case "$BOOT_BACKEND" in
+    grub)
+        GRUB_CONFIG=/boot/grub/grub.cfg
+        [[ -s $GRUB_CONFIG && -r $GRUB_CONFIG ]] || die "无法读取 GRUB 配置: $GRUB_CONFIG"
+        command -v grub-script-check >/dev/null || die '缺少 grub-script-check。'
+        grub_menu_status=0
+        verify_grub_menu || grub_menu_status=$?
+        ((grub_menu_status != 1)) || die 'GRUB 配置或运行、备用内核的启动条目异常，请先检查启动菜单。'
+        ;;
+    u-boot)
+        [[ -s /boot/Image || -s /boot/zImage || -s /boot/uImage ]] || die 'Armbian 启动镜像缺失。'
+        [[ -s /boot/uInitrd ]] || die 'Armbian uInitrd 缺失。'
+        ;;
+    unsupported)
+        die '启动布局尚不能可靠验证，拒绝自动清理。'
+        ;;
+esac
 # Common headers are shared: every installed reverse dependent must be in scope.
 declare -A COMMON_HEADERS=()
 for abi in "${CANDIDATE_ABIS[@]}"; do
@@ -682,11 +701,6 @@ DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTIONS[@]}" \
     -o DPkg::Tools::Options::/bin/bash::Version=3 \
     -o DPkg::Tools::Options::/bin/bash::InfoFD=0 purge -y -- "${CANDIDATES[@]}"
 [[ -s $GUARD_DIR/receipt ]] || die 'APT 未执行事务校验，不能确认操作结果。'
-if [[ $PLATFORM == PVE && -s /etc/kernel/proxmox-boot-uuids ]]; then
-    proxmox-boot-tool refresh || die 'PVE 启动分区同步失败，请检查后再重启。'
-elif [[ $BOOT_BACKEND == grub || ( $PLATFORM == PVE && -d /boot/grub ) ]]; then
-    update-grub || die 'GRUB 更新失败，请检查后再重启。'
-fi
 audit_dpkg
 FINAL_INVENTORY=$(inventory) || die '无法读取清理后的软件包状态。'
 declare -A FINAL_STATUS=()
@@ -699,10 +713,75 @@ for abi in "${!PROTECTED[@]}"; do
         [[ ${FINAL_STATUS[$package]:-} == installed ]] || die "清理后受保护内核组件缺失: $package"
     done <<<"${COMPONENTS[$abi]}"
 done
+case "$BOOT_BACKEND" in
+    pve-esp)
+        proxmox-boot-tool refresh || die '软件包已清理，但 PVE 启动分区同步失败。请检查后再重启。'
+        ;;
+    grub)
+        if ((grub_menu_status)) || ! verify_grub_menu "${CANDIDATE_ABIS[@]}"; then
+            update-grub || die '软件包已清理，但 GRUB 更新失败。请检查后再重启。'
+            refreshed_status=0
+            verify_grub_menu "${CANDIDATE_ABIS[@]}" || refreshed_status=$?
+            if ((grub_menu_status == 2 && refreshed_status == 2)); then
+                warn 'GRUB 已重新生成并通过语法检查，未识别出标准 Linux 启动条目。请在重启前检查启动菜单。'
+            elif ((refreshed_status)); then
+                die '软件包已清理，但 GRUB 菜单未通过校验。请检查后再重启。'
+            fi
+        fi
+        ;;
+    u-boot)
+        [[ -s /boot/Image || -s /boot/zImage || -s /boot/uImage ]] &&
+            [[ -s /boot/uInitrd ]] && boot_state >/dev/null ||
+            die '软件包已清理，但 Armbian 启动入口不完整。请检查后再重启。'
+        ;;
+esac
 current_digests=$(sha256sum -- "${PROTECTED_FILES[@]}") || die '无法校验清理后的受保护内核。'
 [[ $current_digests == "$PROTECTED_DIGESTS" ]] || die '清理后受保护内核文件发生改变，请检查后再重启。'
 printf '\n已完成精确的软件包清理，受保护内核通过文件与包状态校验。\n'
 printf '未执行 autoremove、手工残留删除或重启；文件校验不等于实机启动验证。\n'
+)
+
+verify_grub_menu() {
+    local line name abi='' in_native_menu=0 found_native_entry=0 stale_entry=0 path
+    local -a fields
+    local -A valid_entries=() purged_images=()
+    [[ -s $GRUB_CONFIG ]] && grub-script-check "$GRUB_CONFIG" || return 1
+    for abi in "$@"; do
+        purged_images["${BOOT_IMAGE[$abi]##*/}"]=1
+    done
+    abi=''
+    # Ignore other operating systems and custom entries. GRUB paths are
+    # relative to the GRUB root, which may itself be a separate /boot mount.
+    while IFS= read -r line; do
+        case "$line" in
+            '### BEGIN /etc/grub.d/10_linux ###') in_native_menu=1; continue ;;
+            '### END /etc/grub.d/10_linux ###') break ;;
+        esac
+        ((in_native_menu)) || continue
+        IFS=$' \t' read -r -a fields <<<"$line"
+        case "${fields[0]:-}" in
+            menuentry) abi='' ;;
+            linux|linuxefi|linux16)
+                name=${fields[1]:-}
+                name=${name##*/}
+                abi=${name#vmlinu?-}
+                [[ $abi != "$name" && -n $abi ]] || { abi=''; continue; }
+                found_native_entry=1
+                [[ -z ${purged_images[$name]+x} ]] || stale_entry=1
+                ;;
+            initrd|initrdefi|initrd16)
+                [[ -n $abi ]] || continue
+                for path in "${fields[@]:1}"; do
+                    if [[ ${path##*/} == "initrd.img-$abi" ]]; then
+                        valid_entries["$abi"]=1
+                    fi
+                done
+                ;;
+        esac
+    done <"$GRUB_CONFIG"
+    ((found_native_entry)) || return 2
+    ((!stale_entry)) && [[ -n ${valid_entries[$RUNNING_KERNEL]+x} ]] || return 1
+    [[ -z $FALLBACK_KERNEL || -n ${valid_entries[$FALLBACK_KERNEL]+x} ]]
 }
 
 main "$@"
