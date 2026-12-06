@@ -22,6 +22,7 @@ PVE 还保留 proxmox-boot-tool 自动选择、手工选择及固定的内核。
 --keep 1 是显式减少备用内核的选择，不能覆盖上述保护。
 执行模式显示计划并要求从终端输入 y，不支持无人值守清理。
 仅通过 APT purge 已确认的软件包；不执行 autoremove、不手删残留、不重启。
+支持 Debian、Ubuntu 的 GRUB，以及 PVE 的普通 GRUB 和受管启动分区。
 未知包布局、启动布局和读取错误会使脚本停止或保留无法确认的组件。
 EOF
 }
@@ -73,7 +74,8 @@ manage_kernels() (
 GUARD_DIR=''
 cleanup_guard() {
     if [[ -n $GUARD_DIR ]]; then
-        rm -f -- "$GUARD_DIR/guard" "$GUARD_DIR/allowed" "$GUARD_DIR/receipt"
+        rm -f -- "$GUARD_DIR/guard" "$GUARD_DIR/allowed" "$GUARD_DIR/inventory" "$GUARD_DIR/receipt"
+        if [[ -d $GUARD_DIR/esp ]]; then rmdir -- "$GUARD_DIR/esp"; fi
         rmdir -- "$GUARD_DIR"
     fi
 }
@@ -143,6 +145,9 @@ if [[ $PLATFORM == PVE && -s /etc/kernel/proxmox-boot-uuids ]]; then
     BOOT_BACKEND=pve-esp
 elif [[ $PLATFORM == Armbian && ( -e /boot/Image || -e /boot/zImage || -e /boot/uImage || -e /boot/uInitrd ) ]]; then
     BOOT_BACKEND=u-boot
+elif [[ $PLATFORM == Debian && -d /sys/firmware/efi && -n ${BY_BASE[systemd-boot]+x} ]]; then
+    # A Debian systemd-boot install can leave a GRUB configuration behind.
+    BOOT_BACKEND=unsupported
 elif command -v update-grub >/dev/null && [[ -d /boot/grub ]]; then
     BOOT_BACKEND=grub
 fi
@@ -376,6 +381,7 @@ if ((KEEP >= 2)); then
 fi
 # All boot-tool selections are authoritative, including its automatic fallbacks.
 PVE_SELECTION=''
+declare -A PVE_BOOT_ABIS=()
 if [[ $PLATFORM == PVE ]]; then
     command -v proxmox-boot-tool >/dev/null || die '缺少 proxmox-boot-tool。'
     PVE_SELECTION=$(proxmox-boot-tool kernel list 2>&1) || die "无法读取 PVE 内核选择: $PVE_SELECTION"
@@ -391,26 +397,29 @@ if [[ $PLATFORM == PVE ]]; then
         [[ -n $line ]] || continue
         # proxmox-boot-tool prints this when its manual kernel list is empty.
         [[ $line == 'None.' && $section == manual ]] && continue
-        valid_abi "$line" && [[ $line == *-pve && -n $section ]] || die "未知 PVE 内核列表格式: $line"
+        valid_abi "$line" && [[ -n $section ]] || die "未知 PVE 内核列表格式: $line"
         [[ -n ${IMAGE[$line]+x} ]] || die "PVE 启动选择引用了未安装内核: $line"
+        PVE_BOOT_ABIS["$line"]=1
         protect "$line" "PVE $section"
     done <<<"$PVE_SELECTION"
     ((saw_manual && saw_auto)) || die 'PVE 内核列表缺少必要分区。'
 fi
-boot_state() {
-    local path
-    local -a paths
+BOOT_ALIASES=(/vmlinuz /vmlinux /initrd.img /boot/vmlinuz /boot/vmlinux /boot/initrd.img
+    /boot/Image /boot/zImage /boot/uImage /boot/uInitrd /boot/dtb)
+boot_configs() (
     shopt -s nullglob
-    paths=(/vmlinuz /vmlinux /initrd.img /boot/vmlinuz /boot/vmlinux /boot/initrd.img
-        /boot/Image /boot/zImage /boot/uImage /boot/uInitrd /boot/dtb
-        /vmlinuz.old /vmlinux.old /initrd.img.old /boot/vmlinuz.old /boot/vmlinux.old /boot/initrd.img.old
-        /boot/Image.old /boot/zImage.old /boot/uImage.old /boot/uInitrd.old /boot/dtb.old
+    printf '%s\n' /etc/default/grub /etc/default/grub.d/*.cfg /etc/grub.d/40_custom /boot/grub/custom.cfg \
+        /boot/armbianEnv.txt /boot/boot.cmd /boot/extlinux/extlinux.conf \
+        /boot/loader/loader.conf /boot/loader/entries/*.conf
+)
+boot_state() {
+    local path configs
+    local -a paths
+    configs=$(boot_configs) || return 1
+    mapfile -t paths <<<"$configs"
+    paths+=("${BOOT_ALIASES[@]}" "${BOOT_ALIASES[@]/%/.old}" /boot/grub/grubenv /boot/grub/grub.cfg
         /etc/kernel/proxmox-boot-manual-kernels /etc/kernel/proxmox-boot-pin
-        /etc/kernel/next-boot-pin /etc/kernel/proxmox-boot-uuids
-        /etc/default/grub /etc/default/grub.d/*.cfg /boot/grub/grubenv
-        /boot/armbianEnv.txt /boot/boot.cmd /boot/extlinux/extlinux.conf
-        /boot/loader/loader.conf /boot/loader/entries/*.conf)
-    shopt -u nullglob
+        /etc/kernel/next-boot-pin /etc/kernel/proxmox-boot-uuids /etc/kernel/cmdline)
     for path in "${paths[@]}"; do
         printf '%s|' "$path"
         if [[ -L $path && $path == *.old ]]; then readlink -- "$path" || return 1
@@ -424,16 +433,13 @@ boot_state() {
     done
 }
 INITIAL_BOOT_STATE=$(boot_state) || die '启动引用损坏或无法读取，拒绝清理。'
-shopt -s nullglob
-BOOT_CONFIGS=(/etc/default/grub /etc/default/grub.d/*.cfg /boot/armbianEnv.txt
-    /boot/boot.cmd /boot/extlinux/extlinux.conf /boot/loader/loader.conf /boot/loader/entries/*.conf)
-shopt -u nullglob
+BOOT_CONFIGS=$(boot_configs) || die '无法查找启动配置。'
 declare -A EXTRA_BOOT_ALIASES=()
-for path in "${BOOT_CONFIGS[@]}"; do
+while IFS= read -r path; do
     [[ ! -e $path ]] && continue
     [[ -r $path ]] || die "无法读取启动配置: $path"
     content=$(cat -- "$path") || die "无法读取启动配置: $path"
-    for alias in /vmlinuz.old /vmlinux.old /initrd.img.old /boot/vmlinuz.old /boot/vmlinux.old /boot/initrd.img.old /boot/Image.old /boot/zImage.old /boot/uImage.old /boot/uInitrd.old /boot/dtb.old; do
+    for alias in "${BOOT_ALIASES[@]/%/.old}"; do
         [[ $content != *"$alias"* ]] || EXTRA_BOOT_ALIASES["$alias"]=1
     done
     for abi in "${ABIS[@]}"; do
@@ -454,7 +460,7 @@ for path in "${BOOT_CONFIGS[@]}"; do
             fi
         done <<<"$content"
     fi
-done
+done <<<"$BOOT_CONFIGS"
 if [[ -e /boot/grub/grubenv ]]; then
     command -v grub-editenv >/dev/null || die '缺少 grub-editenv，无法检查保存的启动选择。'
     grub_environment=$(grub-editenv /boot/grub/grubenv list) || die '无法读取 GRUB 保存的启动选择。'
@@ -470,9 +476,7 @@ if [[ -e /boot/grub/grubenv ]]; then
         esac
     done <<<"$grub_environment"
 fi
-BOOT_ALIASES=(/vmlinuz /vmlinux /initrd.img /boot/vmlinuz /boot/vmlinux /boot/initrd.img /boot/Image /boot/zImage /boot/uImage /boot/uInitrd /boot/dtb)
-for alias in "${!EXTRA_BOOT_ALIASES[@]}"; do BOOT_ALIASES+=("$alias"); done
-for path in "${BOOT_ALIASES[@]}"; do
+for path in "${BOOT_ALIASES[@]}" "${!EXTRA_BOOT_ALIASES[@]}"; do
     [[ -e $path || -L $path ]] || continue
     target=$(realpath -e -- "$path") || die "启动链接损坏: $path"
     alias_kind=${path%.old}
@@ -532,25 +536,42 @@ for abi in "${SORTED_ABIS[@]}"; do
         [[ -s ${BOOT_IMAGE[$abi]} ]] || die "受保护内核启动镜像缺失: ${BOOT_IMAGE[$abi]}"
         [[ -s /boot/initrd.img-$abi ]] || die "受保护内核 initrd 缺失: $abi"
         [[ -d /lib/modules/$abi && ! -L /lib/modules/$abi ]] || die "受保护内核模块目录异常: $abi"
-        PROTECTED_FILES+=("${IMAGE_PATH[$abi]}" "${BOOT_IMAGE[$abi]}" "/boot/initrd.img-$abi")
+        PROTECTED_FILES+=("${IMAGE_PATH[$abi]}" "/boot/initrd.img-$abi")
+        [[ ${IMAGE_PATH[$abi]} == "${BOOT_IMAGE[$abi]}" ]] || PROTECTED_FILES+=("${BOOT_IMAGE[$abi]}")
     else
         CANDIDATE_ABIS+=("$abi")
         while IFS= read -r package; do CANDIDATE_SET["$package"]=1; done <<<"${COMPONENTS[$abi]}"
     fi
 done
-PROTECTED_DIGESTS=$(sha256sum -- "${PROTECTED_FILES[@]}") || die '无法记录受保护内核文件校验值。'
 if ((${#CANDIDATE_ABIS[@]} == 0)); then
     printf '没有可清理的内核软件包。未归属软件包的旧文件不在自动删除范围内。\n'
     exit 0
 fi
+printf -v REMOVED_ABIS '%s\n' "${CANDIDATE_ABIS[@]}"
 case "$BOOT_BACKEND" in
+    pve-esp)
+        declare -a ESP_UUIDS=()
+        while IFS= read -r uuid || [[ -n $uuid ]]; do
+            [[ -n $uuid ]] || continue
+            [[ $uuid =~ ^[[:xdigit:]]{4}-[[:xdigit:]]{4}$ ]] || die "PVE 启动分区 UUID 无效（$uuid）。"
+            [[ -b /dev/disk/by-uuid/$uuid ]] || die "找不到 PVE 启动分区（$uuid）。"
+            ESP_UUIDS+=("$uuid")
+        done </etc/kernel/proxmox-boot-uuids
+        ((${#ESP_UUIDS[@]})) || die 'PVE 未列出可核对的启动分区。'
+        [[ -n ${PVE_BOOT_ABIS[$RUNNING_KERNEL]+x} ]] || die 'PVE 启动分区的内核列表缺少当前运行内核。'
+        printf -v PVE_REQUIRED_ABIS '%s\n' "${!PVE_BOOT_ABIS[@]}"
+        ;;
     grub)
         GRUB_CONFIG=/boot/grub/grub.cfg
+        printf -v GRUB_REQUIRED_ABIS '%s\n' "$RUNNING_KERNEL" "$FALLBACK_KERNEL"
         [[ -s $GRUB_CONFIG && -r $GRUB_CONFIG ]] || die "无法读取 GRUB 配置: $GRUB_CONFIG"
         command -v grub-script-check >/dev/null || die '缺少 grub-script-check。'
         grub_menu_status=0
-        verify_grub_menu || grub_menu_status=$?
+        verify_grub_menu "$GRUB_CONFIG" "$GRUB_REQUIRED_ABIS" '' || grub_menu_status=$?
         ((grub_menu_status != 1)) || die 'GRUB 配置或运行、备用内核的启动条目异常，请先检查启动菜单。'
+        if ((grub_menu_status == 2)) && [[ $PLATFORM == Debian || $PLATFORM == PVE ]]; then
+            die '无法识别标准 GRUB 内核启动项，已停止清理。'
+        fi
         ;;
     u-boot)
         [[ -s /boot/Image || -s /boot/zImage || -s /boot/uImage ]] || die 'Armbian 启动镜像缺失。'
@@ -624,30 +645,14 @@ simulate() {
     validate_simulation "$output"
     printf '%s\n' "$output"
 }
-SIMULATION=$(simulate) || exit 1
-printf '%s\n' "$SIMULATION"
+simulate || exit 1
 if ((DRY_RUN)); then printf '\n--dry-run 已完成，系统未被修改。\n'; exit 0; fi
+PROTECTED_DIGESTS=$(sha256sum -- "${PROTECTED_FILES[@]}") || die '无法记录受保护内核文件校验值。'
 ((KEEP != 1)) || warn '--keep 1 会减少备用内核；运行内核及启动选择仍受保护。'
 [[ -r /dev/tty && -w /dev/tty ]] || die '执行模式需要交互式终端，请使用 --dry-run。'
 printf '\n是否执行上述精确清理？[y/N]: ' >/dev/tty
 IFS= read -r confirmation </dev/tty || die '无法读取确认。'
 [[ $confirmation =~ ^[Yy]$ ]] || { printf '操作已取消。\n'; exit 0; }
-audit_dpkg
-current_inventory=$(inventory) || die '无法重新读取软件包状态。'
-current_holds=$(apt-mark showhold) || die '无法重新读取 hold 状态。'
-current_boot=$(boot_state) || die '无法重新读取启动状态。'
-[[ $current_inventory == "$INITIAL_INVENTORY" ]] || die '确认期间软件包状态改变，请重新运行。'
-[[ $current_holds == "$INITIAL_HOLDS" ]] || die '确认期间 hold 状态改变，请重新运行。'
-[[ $current_boot == "$INITIAL_BOOT_STATE" ]] || die '确认期间启动配置改变，请重新运行。'
-current_digests=$(sha256sum -- "${PROTECTED_FILES[@]}") || die '无法重新读取受保护内核。'
-[[ $current_digests == "$PROTECTED_DIGESTS" ]] || die '确认期间受保护内核文件改变，请重新运行。'
-if [[ $PLATFORM == PVE ]]; then
-    current_selection=$(proxmox-boot-tool kernel list 2>&1) || die '无法重新读取 PVE 内核选择。'
-    [[ $current_selection == "$PVE_SELECTION" ]] || die 'PVE 内核选择改变，请重新运行。'
-fi
-FINAL_SIMULATION=$(simulate) || exit 1
-[[ $SIMULATION == "$FINAL_SIMULATION" ]] || die '确认期间 APT 计划改变，请重新运行。'
-
 # Check APT's actual, locked transaction before dpkg. Protocol v3 includes the
 # installed version and architecture. The hook also works with curl | bash.
 # /run may be mounted noexec: use the system interpreter to read the hook.
@@ -655,26 +660,39 @@ FINAL_SIMULATION=$(simulate) || exit 1
 for command_name in mktemp chmod rm rmdir; do command -v "$command_name" >/dev/null || die "缺少必需命令: $command_name"; done
 GUARD_DIR=$(mktemp -d /run/kernel-manager.XXXXXXXX) || die '无法创建事务校验目录。'
 chmod 700 "$GUARD_DIR"
+if [[ $BOOT_BACKEND == pve-esp ]]; then
+    for command_name in unshare mount umount awk; do
+        command -v "$command_name" >/dev/null || die "缺少必需命令（$command_name）。"
+    done
+    mkdir -- "$GUARD_DIR/esp"
+    verify_pve_esps '' || die 'PVE 启动分区在清理前未通过校验。'
+fi
+printf '%s\n' "$INITIAL_INVENTORY" >"$GUARD_DIR/inventory"
 for package in "${CANDIDATES[@]}"; do printf '%s:%s;%s\n' "${package%%:*}" "${ARCH[$package]}" "${VERSION[$package]}"; done >"$GUARD_DIR/allowed"
 {
     printf '#!/usr/bin/env bash\nset -Eeuo pipefail\nexport LC_ALL=C\n'
     printf 'EXPECTED_BOOT=%q\nEXPECTED_KERNEL=%q\n' "$INITIAL_BOOT_STATE" "$RUNNING_KERNEL"
-    printf 'EXPECTED_DIGESTS=%q\n' "$PROTECTED_DIGESTS"
-    declare -p PROTECTED_FILES
-    declare -f boot_state
+    printf 'EXPECTED_DIGESTS=%q\nEXPECTED_HOLDS=%q\nEXPECTED_PVE_SELECTION=%q\n' "$PROTECTED_DIGESTS" "$INITIAL_HOLDS" "$PVE_SELECTION"
+    declare -p PROTECTED_FILES BOOT_ALIASES
+    declare -f boot_state boot_configs inventory
     cat <<'GUARD'
 fail() { printf '错误: APT 事务校验拒绝执行: %s\n' "$*" >&2; exit 1; }
 root=${0%/*}
 [[ ${DPKG_FRONTEND_LOCKED:-} == true ]] || fail 'APT 没有持有前端锁。'
 [[ $(uname -r) == "$EXPECTED_KERNEL" ]] || fail '运行内核改变。'
+inventory | cmp -s -- "$root/inventory" - || fail '确认期间软件包状态改变，或无法读取包状态。'
+holds=$(apt-mark showhold) || fail '无法读取 hold 列表。'
+[[ $holds == "$EXPECTED_HOLDS" ]] || fail '确认期间 hold 状态改变。'
+if [[ -n $EXPECTED_PVE_SELECTION ]]; then
+    selection=$(proxmox-boot-tool kernel list 2>&1) || fail '无法读取 PVE 内核选择。'
+    [[ $selection == "$EXPECTED_PVE_SELECTION" ]] || fail '确认期间 PVE 内核选择改变。'
+fi
 current_boot=$(boot_state) || fail '无法读取启动配置。'
 [[ $current_boot == "$EXPECTED_BOOT" ]] || fail '启动配置改变。'
 current_digests=$(sha256sum -- "${PROTECTED_FILES[@]}") || fail '无法读取受保护内核。'
 [[ $current_digests == "$EXPECTED_DIGESTS" ]] || fail '受保护内核文件改变。'
-holds=$(apt-mark showhold) || fail '无法读取 hold 列表。'
-declare -A allowed=() seen=() held=()
+declare -A allowed=() seen=()
 while IFS=';' read -r key version; do allowed["$key"]=$version; done <"$root/allowed"
-while IFS= read -r name; do [[ -z $name ]] || held["${name%%:*}"]=1; done <<<"$holds"
 IFS= read -r line || fail '没有事务协议头。'
 [[ $line == 'VERSION 3' ]] || fail "不支持的事务协议: $line"
 separator=0
@@ -687,7 +705,6 @@ while IFS= read -r line || [[ -n $line ]]; do
     key=${fields[0]}:${fields[2]}
     [[ -n ${allowed[$key]+x} ]] || fail "未授权软件包或架构: $key"
     [[ ${allowed[$key]} == "${fields[1]}" ]] || fail "软件包版本改变: $key"
-    [[ -z ${held[${fields[0]}]+x} ]] || fail "软件包已 hold: $key"
     seen["$key"]=1
 done
 for key in "${!allowed[@]}"; do [[ -n ${seen[$key]+x} ]] || fail "事务缺少预期删除: $key"; done
@@ -707,21 +724,31 @@ declare -A FINAL_STATUS=()
 while IFS=';' read -r package status rest; do [[ -z $package ]] || FINAL_STATUS["$package"]=$status; done <<<"$FINAL_INVENTORY"
 for package in "${CANDIDATES[@]}"; do [[ ${FINAL_STATUS[$package]:-not-installed} == not-installed ]] || die "软件包未完整 purge: $package"; done
 for abi in "${!PROTECTED[@]}"; do
-    package=${IMAGE[$abi]}
-    [[ ${FINAL_STATUS[$package]:-} == installed && -s ${IMAGE_PATH[$abi]} && -s ${BOOT_IMAGE[$abi]} && -s /boot/initrd.img-$abi && -d /lib/modules/$abi ]] || die "清理后受保护内核不完整: $abi"
+    [[ -d /lib/modules/$abi && ! -L /lib/modules/$abi ]] || die "清理后受保护内核的模块目录异常（$abi）。"
     while IFS= read -r package; do
         [[ ${FINAL_STATUS[$package]:-} == installed ]] || die "清理后受保护内核组件缺失: $package"
     done <<<"${COMPONENTS[$abi]}"
 done
+current_digests=$(sha256sum -- "${PROTECTED_FILES[@]}") || die '无法校验清理后的受保护内核。'
+[[ $current_digests == "$PROTECTED_DIGESTS" ]] || die '清理后受保护内核文件发生改变，请检查后再重启。'
+
 case "$BOOT_BACKEND" in
     pve-esp)
-        proxmox-boot-tool refresh || die '软件包已清理，但 PVE 启动分区同步失败。请检查后再重启。'
+        esp_status=0
+        verify_pve_esps "$REMOVED_ABIS" || esp_status=$?
+        if ((esp_status == 10)); then
+            proxmox-boot-tool refresh || die '软件包已清理，但 PVE 启动分区同步失败。请检查后再重启。'
+            verify_pve_esps "$REMOVED_ABIS" || die '软件包已清理，但重新同步后启动分区仍未通过校验。请检查后再重启。'
+        elif ((esp_status)); then
+            die '软件包已清理，但无法核对 PVE 启动分区。请检查后再重启。'
+        fi
+        printf 'PVE 启动分区校验通过。\n'
         ;;
     grub)
-        if ((grub_menu_status)) || ! verify_grub_menu "${CANDIDATE_ABIS[@]}"; then
+        if ((grub_menu_status)) || ! verify_grub_menu "$GRUB_CONFIG" "$GRUB_REQUIRED_ABIS" "$REMOVED_ABIS"; then
             update-grub || die '软件包已清理，但 GRUB 更新失败。请检查后再重启。'
             refreshed_status=0
-            verify_grub_menu "${CANDIDATE_ABIS[@]}" || refreshed_status=$?
+            verify_grub_menu "$GRUB_CONFIG" "$GRUB_REQUIRED_ABIS" "$REMOVED_ABIS" || refreshed_status=$?
             if ((grub_menu_status == 2 && refreshed_status == 2)); then
                 warn 'GRUB 已重新生成并通过语法检查，未识别出标准 Linux 启动条目。请在重启前检查启动菜单。'
             elif ((refreshed_status)); then
@@ -735,21 +762,18 @@ case "$BOOT_BACKEND" in
             die '软件包已清理，但 Armbian 启动入口不完整。请检查后再重启。'
         ;;
 esac
-current_digests=$(sha256sum -- "${PROTECTED_FILES[@]}") || die '无法校验清理后的受保护内核。'
-[[ $current_digests == "$PROTECTED_DIGESTS" ]] || die '清理后受保护内核文件发生改变，请检查后再重启。'
-printf '\n已完成精确的软件包清理，受保护内核通过文件与包状态校验。\n'
+printf '\n已清理的内核\n'
+printf '  - %s\n' "${CANDIDATE_ABIS[@]}"
+printf '受保护内核通过文件和包状态校验。\n'
 printf '未执行 autoremove、手工残留删除或重启；文件校验不等于实机启动验证。\n'
 )
 
 verify_grub_menu() {
+    local config=$1 required=$2 removed=$'\n'$3$'\n'
     local line name abi='' in_native_menu=0 found_native_entry=0 stale_entry=0 path
     local -a fields
-    local -A valid_entries=() purged_images=()
-    [[ -s $GRUB_CONFIG ]] && grub-script-check "$GRUB_CONFIG" || return 1
-    for abi in "$@"; do
-        purged_images["${BOOT_IMAGE[$abi]##*/}"]=1
-    done
-    abi=''
+    local -A valid_entries=()
+    [[ -s $config ]] && grub-script-check "$config" || return 1
     # Ignore other operating systems and custom entries. GRUB paths are
     # relative to the GRUB root, which may itself be a separate /boot mount.
     while IFS= read -r line; do
@@ -767,7 +791,7 @@ verify_grub_menu() {
                 abi=${name#vmlinu?-}
                 [[ $abi != "$name" && -n $abi ]] || { abi=''; continue; }
                 found_native_entry=1
-                [[ -z ${purged_images[$name]+x} ]] || stale_entry=1
+                [[ $removed != *$'\n'"$abi"$'\n'* ]] || stale_entry=1
                 ;;
             initrd|initrdefi|initrd16)
                 [[ -n $abi ]] || continue
@@ -778,10 +802,96 @@ verify_grub_menu() {
                 done
                 ;;
         esac
-    done <"$GRUB_CONFIG"
+    done <"$config"
     ((found_native_entry)) || return 2
-    ((!stale_entry)) && [[ -n ${valid_entries[$RUNNING_KERNEL]+x} ]] || return 1
-    [[ -z $FALLBACK_KERNEL || -n ${valid_entries[$FALLBACK_KERNEL]+x} ]]
+    ((!stale_entry)) || return 1
+    while IFS= read -r abi; do
+        [[ -z $abi || -n ${valid_entries[$abi]+x} ]] || return 1
+    done <<<"$required"
 }
+
+# Return 10 for readable but stale files. An unreadable layout must not cause writes.
+check_pve_esp_contents() {
+    local root=$1 required=$2 removed=$3 abi base entry file rc loader_default
+    local -a grub_efi=("$root"/EFI/proxmox/grub*.efi)
+    local managed_grub=0
+    if [[ ! -d /sys/firmware/efi ]] || ((${#grub_efi[@]})); then
+        [[ -d $root/grub && ! -e $root/loader/loader.conf ]] || return 2
+        command -v grub-script-check >/dev/null || return 2
+        managed_grub=1
+    else
+        local -a systemd_efi=("$root"/EFI/systemd/systemd-boot*.efi)
+        [[ -s $root/loader/loader.conf && -d $root/EFI/proxmox && ${#systemd_efi[@]} -gt 0 ]] || return 2
+        loader_default=$(awk '$1 == "default" { entry=$2 } END { print entry }' "$root/loader/loader.conf") || return 2
+    fi
+    while IFS= read -r abi; do
+        [[ -n $abi ]] || continue
+        base=$root
+        if ((!managed_grub)); then
+            base="$root/EFI/proxmox/$abi"
+            entry="$root/loader/entries/proxmox-$abi.conf"
+            [[ -s $entry ]] || return 10
+            awk -v abi="$abi" -v dir="/EFI/proxmox/$abi" '
+                $1 == "version" { version = $2 }
+                $1 == "linux" { linux = $2 }
+                $1 == "initrd" && $2 == dir "/initrd.img-" abi { initrd = 1 }
+                END { exit !(version == abi && linux == dir "/vmlinuz-" abi && initrd) }
+            ' "$entry" || return 10
+        fi
+        for file in "vmlinuz-$abi" "initrd.img-$abi"; do
+            [[ -s $base/$file ]] || return 10
+            rc=0
+            cmp -s -- "/boot/$file" "$base/$file" || rc=$?
+            if ((rc == 1)); then return 10; fi
+            ((rc == 0)) || return 2
+        done
+    done <<<"$required"
+    while IFS= read -r abi; do
+        [[ -n $abi ]] || continue
+        if ((managed_grub)); then
+            [[ ! -e $root/vmlinuz-$abi && ! -e $root/initrd.img-$abi ]] || return 10
+        else
+            [[ ! -e $root/EFI/proxmox/$abi && ! -e $root/loader/entries/proxmox-$abi.conf &&
+                $loader_default != "proxmox-$abi.conf" ]] || return 10
+        fi
+    done <<<"$removed"
+    if ((managed_grub)); then
+        rc=0
+        verify_grub_menu "$root/grub/grub.cfg" "$required" "$removed" || rc=$?
+        if ((rc == 1)); then return 10; fi
+        return "$rc"
+    fi
+}
+
+check_pve_esp_partitions() {
+    local root=$1 required=$2 removed=$3 uuid rc result=0
+    shift 3
+    shopt -s nullglob nocaseglob
+    for uuid; do
+        mount -t vfat -o ro,nosuid,nodev,noexec -- "/dev/disk/by-uuid/$uuid" "$root" || return 2
+        rc=0
+        check_pve_esp_contents "$root" "$required" "$removed" || rc=$?
+        umount -- "$root" || return 2
+        case "$rc" in
+            0) ;;
+            10)
+                printf 'PVE 启动分区（%s）上的内核或启动项与预期不一致。\n' "$uuid" >&2
+                result=10
+                ;;
+            *)
+                printf '无法核对 PVE 启动分区（%s）的布局或文件。\n' "$uuid" >&2
+                return 2
+                ;;
+        esac
+    done
+    return "$result"
+}
+
+# The private namespace keeps these temporary read-only mounts out of the host.
+verify_pve_esps() (
+    export -f check_pve_esp_partitions check_pve_esp_contents verify_grub_menu
+    unshare --mount --propagation private /bin/bash -c 'check_pve_esp_partitions "$@"' \
+        kernel-manager "$GUARD_DIR/esp" "$PVE_REQUIRED_ABIS" "$1" "${ESP_UUIDS[@]}"
+)
 
 main "$@"
